@@ -138,4 +138,4 @@ single-recovery budget is an operational guardrail.
 Design reference. [Anthropic, Building agents — When to fold
 subagents into your main agent loop](https://claude.com/resources/articles/building-agents-when-to-fold-subagents-into-your-main-agent-loop).
 
-Copyright (c) 2026 Geoffrey1500
+Copyright (c) 2026 Multi-Agent Router contributors
