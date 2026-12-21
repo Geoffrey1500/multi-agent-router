@@ -1,0 +1,4 @@
+interface:
+  display_name: "Multi-Agent Router"
+  short_description: "Gate subagents, isolate context, and enforce clean handoffs"
+  default_prompt: "Use $multi-agent-router to decide whether subagents are warranted, keep coupled work in the main agent, and manage bounded delegation, verification, and cleanup."

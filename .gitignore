@@ -1,0 +1,26 @@
+# Local sessions, credentials and development output
+.env
+.env.*
+*.pem
+*.key
+*.jsonl
+*.log
+*.trace
+traces/
+logs/
+sessions/
+reports/
+auth.json
+credentials.json
+.codex/
+.agents/
+.cursor/
+.claude/
+.codegraph/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
