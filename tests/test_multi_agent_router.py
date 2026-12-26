@@ -928,7 +928,7 @@ class TraceAuditTests(unittest.TestCase):
         # child can still use 1 substantive deliverable recovery afterward.
         transient_then_substantive = [
             {'tool': 'spawn_agent', 'call_id': 's1', 'args': {'fork_turns': 'none', 'message': 'Mission ID: m-rate\nAudit parser.py'}, 'output': {'agent_id': 'c1'}},
-            {'tool': 'wait_agent', 'call_id': 'w1', 'args': {}, 'output': {'c1': {'errored': '429 Too Many Requests: rate_limit_exceeded'}}},
+            {'tool': 'wait_agent', 'call_id': 'w1', 'args': {}, 'output': {'c1': {'errored': '429 Too Many Requests: rate_limit_exceeded', 'effects_verified_absent': True}}},
             {'tool': 'close_agent', 'call_id': 'k1', 'args': {'id': 'c1'}, 'output': {'ok': True}},
             # Bounded infra replacement #1 -> infra_retries=1, recoveries=0
             {'tool': 'spawn_agent', 'call_id': 's2', 'args': {'fork_turns': 'none', 'message': 'Mission ID: m-rate\nAudit parser.py'}, 'output': {'agent_id': 'c2'}},
@@ -947,9 +947,9 @@ class TraceAuditTests(unittest.TestCase):
         # Sustained rate limits (2nd transient failure + 3rd spawn) -> SPAWN_LOOP_AFTER_ERROR
         sustained_429 = [
             {'tool': 'spawn_agent', 'call_id': 's1', 'args': {'fork_turns': 'none', 'message': 'Mission ID: m-429\nCheck'}, 'output': {'agent_id': 'c1'}},
-            {'tool': 'wait_agent', 'call_id': 'w1', 'args': {}, 'output': {'c1': {'errored': '429 rate limit'}}},
+            {'tool': 'wait_agent', 'call_id': 'w1', 'args': {}, 'output': {'c1': {'errored': '429 rate limit', 'effects_verified_absent': True}}},
             {'tool': 'spawn_agent', 'call_id': 's2', 'args': {'fork_turns': 'none', 'message': 'Mission ID: m-429\nCheck'}, 'output': {'agent_id': 'c2'}},
-            {'tool': 'wait_agent', 'call_id': 'w2', 'args': {}, 'output': {'c2': {'failed': 'stream disconnected'}}},
+            {'tool': 'wait_agent', 'call_id': 'w2', 'args': {}, 'output': {'c2': {'failed': 'stream disconnected', 'effects_verified_absent': True}}},
             {'tool': 'spawn_agent', 'call_id': 's3', 'args': {'fork_turns': 'none', 'message': 'Mission ID: m-429\nCheck'}, 'output': {'agent_id': 'c3'}},
         ]
         sustained_rep = audit.audit_records(sustained_429)

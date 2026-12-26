@@ -269,7 +269,20 @@ TRANSIENT_INFRA_ERROR_RE = re.compile(
     r')',
     re.IGNORECASE,
 )
-FERNET_TOKEN_RE = re.compile(r'^gAAAAA[A-Za-z0-9_-]{40,}$')
+FERNET_TOKEN_RE = re.compile(r'^gAAAAA[A-Za-z0-9_-]{40,}={0,2}$')
+ATTEMPT_NAME_RE = re.compile(r'(?:/root/)?(m[0-9]+)_a([1-9][0-9]{0,8})')
+DENIED_RE = re.compile(
+    r'\b(?:permission[_ ]denied|access[_ ]denied|forbidden|approval[_ ](?:denied|required)|'
+    r'unauthorized|model[_ ](?:not[_ ]available|not[_ ]allowed|entitlement))\b|权限不足|拒绝访问',
+    re.IGNORECASE,
+)
+ZH_ACK_RE = re.compile(
+    r'(?:收到(?:了)?|好的?|明白(?:了)?|了解(?:了)?|谢谢(?:你)?|多谢|辛苦了|干得好|'
+    r'(?:请)?(?:先|原地)?待命|等待(?:下一步|后续)指令|不用继续|暂无其他任务|'
+    r'进度如何|现在什么进度|有进展吗|完成了吗|做完了吗)'
+)
+# Explicit sub-minute waits are the only blocking waits considered short polls.
+LONG_WAIT_MS = 60_000
 
 
 class TraceParseError(ValueError):
@@ -300,8 +313,6 @@ class ChildState:
     closed: bool = False
     interrupted: bool = False
     recoveries: int = 0
-    infra_retries: int = 0
-    transient_infra_failed: bool = False
     messages: int = 0
 
 
@@ -311,7 +322,9 @@ class MissionState:
     child_ids: list[str] = field(default_factory=list)
     recoveries: int = 0
     infra_retries: int = 0
-    pending_transient_retry: bool = False
+    retry_origin: str | None = None  # 'dispatch' (no child) or 'execution' (verified no effects)
+    blocked: bool = False
+    attempts: int = 0
 
 
 @dataclass
@@ -353,6 +366,7 @@ class AuditReport:
     active_at_exit: list[str] = field(default_factory=list)
     recoveries_by_child: dict[str, int] = field(default_factory=dict)
     recoveries_by_mission: dict[str, int] = field(default_factory=dict)
+    infra_retries_by_mission: dict[str, int] = field(default_factory=dict)
     infra_retries: int = 0
     post_close_wakeups: int = 0
     full_history_forks: int = 0
@@ -361,12 +375,27 @@ class AuditReport:
     root_substantive_calls: int = 0
     root_worked_during_parallel: bool = False
     close_tool_effective: bool = False
+    identified_attempts: int = 0
+    unverified: list[Violation] = field(default_factory=list)
     violations: list[Violation] = field(default_factory=list)
+
+    @property
+    def status(self) -> str:
+        if self.violations:
+            return 'FAIL'
+        return 'UNVERIFIED' if self.unverified else 'PASS'
+
+    @property
+    def attempts(self) -> int:
+        return self.total_spawns + self.failed_spawns
 
     def to_dict(self) -> dict[str, Any]:
         return {
             'source': self.source,
-            'ok': not self.violations,
+            'status': self.status,
+            'ok': self.status == 'PASS',
+            'mission_coverage': {'identified': self.identified_attempts, 'attempts': self.attempts},
+            'unverified': [v.to_dict() for v in self.unverified],
             'session_agent_path': self.session_agent_path,
             'is_subagent_trace': self.is_subagent_trace,
             'total_spawns': self.total_spawns,
@@ -379,6 +408,7 @@ class AuditReport:
             'active_at_exit': self.active_at_exit,
             'recoveries_by_child': self.recoveries_by_child,
             'recoveries_by_mission': self.recoveries_by_mission,
+            'infra_retries_by_mission': self.infra_retries_by_mission,
             'infra_retries': self.infra_retries,
             'post_close_wakeups': self.post_close_wakeups,
             'full_history_forks': self.full_history_forks,
@@ -977,6 +1007,7 @@ def extract_events(
                                 'agent_path': item.get('agent_path'),
                                 'agent_thread_id': item.get('agent_thread_id'),
                                 'error': item.get('error') or item.get('message'),
+                                'zero_effects': _zero_effects_verified(item),
                             },
                         )
                     )
@@ -1015,6 +1046,8 @@ def extract_events(
                         synth_out: Any = {'error': item.get('error') or 'collab_tool_call failed'}
                     elif normalize_tool_name(tname) == 'spawn_agent' and first_target:
                         synth_out = {'agent_id': first_target, 'status': states}
+                    elif normalize_tool_name(tname) == 'close_agent' and states is None:
+                        synth_out = {'ok': item.get('status') == 'completed'}
                     elif states is not None:
                         synth_out = {'status': states}
                     else:
@@ -1278,6 +1311,7 @@ def _extract_child_id_from_output(output: Any) -> str | None:
         for key in (
             'agent_id',
             'agent_path',
+            'agent_name',
             'task_name',
             'thread_id',
             'task_id',
@@ -1343,20 +1377,21 @@ def _is_tool_error(output: Any, allow_child_id: bool = False) -> bool:
     if output is None:
         return False
     if isinstance(output, dict):
-        if output.get('is_error') is True or output.get('ok') is False:
+        if output.get('is_error') is True or output.get('ok') is False or output.get('success') is False:
             return True
         if 'error' in output and output['error']:
             return True
         status = str(output.get('status', '')).lower()
-        if status in {'error', 'failed', 'rejected', 'capacity_exceeded', 'aborted', 'rate_limited', 'quota_exceeded'}:
+        if DENIED_RE.match(status) or status in {
+            'error', 'failed', 'rejected', 'capacity_exceeded', 'aborted', 'rate_limited', 'quota_exceeded',
+        }:
             return True
-        if allow_child_id and _extract_child_id_from_output(output):
-            return False
         return False
     if isinstance(output, str):
         if allow_child_id and _extract_child_id_from_output(output):
             return False
-        return bool(ERROR_TEXT_RE.search(output))
+        return bool(ERROR_TEXT_RE.search(output) or DENIED_RE.match(output)
+                    or (allow_child_id and TRANSIENT_INFRA_ERROR_RE.match(output)))
     return False
 
 
@@ -1407,6 +1442,9 @@ def _is_courtesy_or_standby(text: str) -> bool:
     stripped = text.strip()
     if not stripped or FERNET_TOKEN_RE.match(stripped):
         return False
+    clauses = re.split(r'[\s，。！？、,.!?；;]+', stripped.rstrip('，。！？、,.!?；;'))
+    if all(ZH_ACK_RE.fullmatch(part) for part in clauses):
+        return True
     if not IMPERATIVE_WORK_RE.search(stripped):
         if COURTESY_SHORT_RE.match(stripped) or STATUS_POLL_TEXT_RE.match(stripped):
             return True
@@ -1419,7 +1457,9 @@ def _is_vague_recovery(text: str) -> bool:
     stripped = text.strip()
     if not stripped or FERNET_TOKEN_RE.match(stripped):
         return False
-    return bool(VAGUE_RECOVERY_RE.match(stripped))
+    return bool(VAGUE_RECOVERY_RE.match(stripped) or re.fullmatch(
+        r'(?:请)?(?:继续|继续做|再试一次|继续改进|再检查一下)[。！!]*', stripped
+    ))
 
 
 def _target_id(args: dict[str, Any]) -> str | None:
@@ -1474,6 +1514,31 @@ def _target_ids(args: dict[str, Any]) -> list[str]:
     if single and single not in result:
         result.append(single)
     return result
+
+
+def _close_confirmed(output: Any, targets: set[str], *, all_children: bool) -> bool:
+    """Require positive acknowledgement, scoped to this request and child."""
+    if _is_tool_error(output):
+        return False
+    if isinstance(output, str):
+        text = output.strip()
+        if text.lower() in {'closed', 'shutdown', 'killed', 'terminated'}:
+            return True
+        if all_children:
+            return text == 'Killed all active subagents'
+        return any(text in (f'Killed subagent {tid}', f'Killed {tid}') for tid in targets)
+    if not isinstance(output, dict) or output.get('timed_out') or output.get('timeout'):
+        return False
+    target = _extract_child_id_from_output(output)
+    if (target and target not in targets) or output.get('closed') is False:
+        return False
+    status = output.get('status')
+    if isinstance(status, dict):
+        return any(tid in status and _close_confirmed(status[tid], targets, all_children=False)
+                   for tid in targets)
+    if status is not None:
+        return str(status).lower() in {'closed', 'shutdown', 'killed', 'terminated', 'success'}
+    return output.get('ok') is True or output.get('success') is True or output.get('closed') is True
 
 
 def _classify_state_and_detail(value: Any) -> tuple[str | None, str]:
@@ -1539,12 +1604,44 @@ def _extract_agy_active_subagent_ids(output: Any) -> set[str] | None:
     return ids
 
 
+def _has_effects(data: Any) -> bool:
+    return isinstance(data, dict) and any(data.get(key) for key in ('writes', 'partial_output', 'external_side_effects'))
+
+
+def _zero_effects_verified(data: Any) -> bool:
+    """Audit annotation on a per-attempt result, never inferred from silence or a prompt."""
+    return isinstance(data, dict) and data.get('effects_verified_absent') is True and not _has_effects(data)
+
+
+def _dispatch_rejected(data: Any) -> bool:
+    # A refusal at dispatch is distinct from a timeout or an error mentioning a status code.
+    if _has_effects(data) or _extract_child_id_from_output(data):
+        return False
+    if _zero_effects_verified(data):
+        return True
+    if isinstance(data, dict):
+        if data.get('effects_verified_absent') is False:
+            return False
+        if data.get('status') == 'rate_limited':
+            return True
+    return bool(re.fullmatch(
+        r'(?:429(?: too many requests)?(?::? rate limit (?:reached|exceeded)(?: for [^\n]+)?)?|'
+        r'429 rate limit|rate limit(?: reached| exceeded)?|too many requests|overloaded)',
+        _error_text(data).strip(), re.IGNORECASE,
+    ))
+
+
+def _long_or_unspecified_wait(args: dict[str, Any]) -> bool:
+    timeout = args.get('timeout_ms')
+    return not isinstance(timeout, (int, float)) or timeout >= LONG_WAIT_MS
+
+
 def _extract_status_updates(
     output: Any,
     known_keys: set[str],
-) -> tuple[dict[str, tuple[str, str]], bool, bool]:
-    """Return ({raw_agent_key: ('terminal' | 'non_terminal', error_detail)}, timed_out, explicit_completed_wait)."""
-    updates: dict[str, tuple[str, str]] = {}
+) -> tuple[dict[str, tuple[str, str, bool]], bool, bool]:
+    """Collect state, error detail and verified effect evidence per target, plus wait flags."""
+    updates: dict[str, tuple[str, str, bool]] = {}
     timed_out = False
     explicit_completed_wait = False
     normalized = _normalize_output(output)
@@ -1557,7 +1654,7 @@ def _extract_status_updates(
         if xml_status:
             kind, detail = _classify_state_and_detail(xml_status.group(1))
             if kind and xml_tid:
-                updates[xml_tid.group(1).strip()] = (kind, detail)
+                updates[xml_tid.group(1).strip()] = (kind, detail, False)
             elif kind == 'non_terminal':
                 timed_out = True
         parsed_agy_list = _parse_agy_active_subagent_list(normalized)
@@ -1605,13 +1702,13 @@ def _extract_status_updates(
                             extra = ' '.join(
                                 str(node[k]) for k in ('error', 'message', 'reason', 'detail') if node.get(k)
                             )
-                            updates[cid] = (kind, f'{detail} {extra}'.strip())
+                            updates[cid] = (kind, f'{detail} {extra}'.strip(), _zero_effects_verified(node))
                         break
             for k, v in node.items():
                 if k != '/root' and k in known_keys:
                     kind, detail = _classify_state_and_detail(v)
                     if kind:
-                        updates[k] = (kind, detail)
+                        updates[k] = (kind, detail, _zero_effects_verified(v))
                         continue
                 if isinstance(v, (dict, list)):
                     stack.append(v)
@@ -1665,11 +1762,11 @@ def audit_records(
     missions: dict[str, MissionState] = {}
     pending_spawns: dict[int, tuple[NormalizedCall, str]] = {}
     call_id_to_spawn_index: dict[str, int] = {}
-    failed_spawn_calls: dict[int, NormalizedCall] = {}
+    failed_spawn_calls: dict[int, MissionState | None] = {}
     awaiting_capacity_reconcile = False
     hard_quota_exhausted = False
-    pending_transient_spawn_retry = False
-    transient_spawn_retries = 0
+    # Bind receipts at call time, never to the roster at a later reply.
+    pending_closes: dict[int, list[tuple[ChildState, set[str]]]] = {}
     consecutive_failed_spawns = 0
     poll_streak = 0
     poll_violation_emitted = False
@@ -1872,17 +1969,64 @@ def audit_records(
                 )
             )
 
-    def mark_child_terminal(child: ChildState, detail: str = '') -> None:
+    def begin_attempt(call: NormalizedCall) -> tuple[MissionState | None, bool]:
+        mid = _extract_mission_id(call.args)
+        tag = ATTEMPT_NAME_RE.fullmatch(str(call.args.get('task_name', ''))) if call.base_name == 'spawn_agent' else None
+        if tag:
+            if mid and mid != tag[1]:
+                report.violations.append(Violation('MISSION_ID_CONFLICT', 'Task name and mission ID disagree.', call.index))
+            mid = tag[1]
+        if not mid:
+            report.unverified.append(Violation(
+                'MISSING_MISSION_ID', 'Cannot link attempt to a mission or verify its retry budget.', call.index,
+            ))
+            return None, False
+
+        report.identified_attempts += 1
+        mission = missions.setdefault(mid, MissionState(mid))
+        mission.attempts += 1
+        if tag and int(tag[2]) != mission.attempts:
+            report.unverified.append(Violation(
+                'ATTEMPT_SEQUENCE', 'Missing, duplicate or out-of-order attempt number.', call.index,
+            ))
+        if mission.blocked:
+            report.violations.append(Violation(
+                'SPAWN_LOOP_AFTER_ERROR', 'Retried a mission after a non-retryable failure.', call.index,
+            ))
+        origin = mission.retry_origin
+        if origin:
+            mission.retry_origin = None
+            mission.infra_retries += 1
+            report.infra_retries += 1
+        # Dispatch failures during correction must not erase the corrective attempt.
+        return mission, origin == 'execution'
+
+    def observe_failure(mission: MissionState | None, detail: str, index: int, *,
+                        zero_effects: bool, origin: str = 'execution') -> None:
         nonlocal hard_quota_exhausted
+        if QUOTA_EXHAUSTED_RE.search(detail):
+            hard_quota_exhausted = True
+        elif mission and (DENIED_RE.search(detail) or UNAVAILABLE_ROLE_ERROR_RE.search(detail)):
+            mission.blocked = True
+        elif mission and TRANSIENT_INFRA_ERROR_RE.search(detail):
+            if mission.infra_retries:
+                mission.blocked = True
+            elif zero_effects:
+                mission.retry_origin = origin
+            else:
+                report.unverified.append(Violation(
+                    'UNVERIFIED_EFFECTS', 'No proof of zero writes, partial results and external effects. '
+                    'Any replacement counts against the recovery budget.', index,
+                ))
+
+    def mark_child_terminal(child: ChildState, detail: str = '', *, zero_effects: bool = False) -> None:
+        if child.completed or child.closed:
+            return
         child.completed = True
         if detail:
-            if QUOTA_EXHAUSTED_RE.search(detail):
-                hard_quota_exhausted = True
-                child.transient_infra_failed = False
-            elif TRANSIENT_INFRA_ERROR_RE.search(detail) and child.recoveries == 0 and child.messages == 0:
-                child.transient_infra_failed = True
-                if child.mission_id and child.mission_id in missions:
-                    missions[child.mission_id].pending_transient_retry = True
+            mission = missions.get(child.mission_id) if child.mission_id else None
+            if not mission or (mission.child_ids and mission.child_ids[-1] == child.child_id):
+                observe_failure(mission, detail, child.spawn_index, zero_effects=zero_effects)
 
     def handle_cross_mission_reuse(
         call: NormalizedCall,
@@ -1907,7 +2051,6 @@ def audit_records(
         if existed:
             bump_mission_recovery(new_mission_id, call.index, child.child_id, f'via {call.base_name}')
         child.mission_id = new_mission_id
-        child.transient_infra_failed = False
         if starts_turn:
             child.completed = False
             child.interrupted = False
@@ -1938,29 +2081,6 @@ def audit_records(
         if child.mission_id is None and new_mission_id:
             child.mission_id = new_mission_id
             ensure_mission(new_mission_id, child.child_id)
-
-        if child.transient_infra_failed:
-            child.transient_infra_failed = False
-            child.infra_retries += 1
-            report.infra_retries += 1
-            child.completed = False
-            child.interrupted = False
-            exceeded = child.infra_retries > 1
-            if child.mission_id and child.mission_id in missions:
-                m = missions[child.mission_id]
-                m.pending_transient_retry = False
-                m.infra_retries += 1
-                exceeded = exceeded or m.infra_retries > 1
-            if exceeded:
-                report.violations.append(
-                    Violation(
-                        code='SPAWN_LOOP_AFTER_ERROR',
-                        message='Exceeded single transient rate-limit/transport retry allowance; fold remaining work into the root.',
-                        call_index=call.index,
-                        child_id=child.child_id,
-                    )
-                )
-            return
 
         if prompt_text and _is_vague_recovery(prompt_text):
             report.violations.append(
@@ -2053,8 +2173,8 @@ def audit_records(
             elif act_kind in TERMINAL_STATES:
                 resolved = resolve_cid(apath) or resolve_cid(atid)
                 if resolved and resolved in children:
-                    err_detail = f'{act_kind} {act_err}'.strip() if act_kind in ERROR_STATES or act_err else ''
-                    mark_child_terminal(children[resolved], err_detail)
+                    err_detail = f'{act_kind} {act_err}'.strip() if act_kind in ERROR_STATES else ''
+                    mark_child_terminal(children[resolved], err_detail, zero_effects=payload.get('zero_effects', False))
                     awaiting_capacity_reconcile = False
                     consecutive_failed_spawns = 0
                     poll_streak = 0
@@ -2074,32 +2194,8 @@ def audit_records(
                     continue
                 action = str(args.get('Action') or args.get('action') or '').strip().lower()
                 if action in {'kill', 'kill_all'}:
-                    poll_streak = 0
-                    poll_violation_emitted = False
-                    if call.has_output and _is_tool_error(call.output, allow_child_id=False):
-                        continue
-                    if cfg.close_tool_mode == 'auto':
-                        report.close_tool_effective = True
-                    awaiting_capacity_reconcile = False
-                    consecutive_failed_spawns = 0
-                    if action == 'kill_all':
-                        targets_to_close = [cid for cid, c in children.items() if not c.closed]
-                    else:
-                        targets_to_close = []
-                        for raw_tid in _target_ids(args):
-                            resolved_tid = resolve_cid(raw_tid)
-                            if resolved_tid and resolved_tid in children and not children[resolved_tid].closed:
-                                if resolved_tid not in targets_to_close:
-                                    targets_to_close.append(resolved_tid)
-                    for closed_cid in targets_to_close:
-                        children[closed_cid].closed = True
-                        children[closed_cid].completed = True
-                        report.verified_slot_releases += 1
-                        for p_idx, (_, p_cid) in list(pending_spawns.items()):
-                            if p_cid == closed_cid:
-                                pending_spawns.pop(p_idx, None)
-                    continue
-                if action in {'list', 'status'}:
+                    bname = 'close_agent'
+                elif action in {'list', 'status'}:
                     bname = 'list_agents'
                 else:
                     continue
@@ -2331,20 +2427,10 @@ def audit_records(
                             )
                         )
 
-                mission_id = _extract_mission_id(args)
-                consumed_spawn_infra_retry = False
-                if pending_transient_spawn_retry:
-                    pending_transient_spawn_retry = False
-                    transient_spawn_retries += 1
-                    consumed_spawn_infra_retry = True
-
+                mission, replace_clean_child = begin_attempt(call)
+                mission_id = mission.mission_id if mission else None
                 if call.has_output and _is_tool_error(call.output, allow_child_id=True):
-                    if consumed_spawn_infra_retry:
-                        report.infra_retries += 1
-                        if mission_id and mission_id in missions:
-                            missions[mission_id].pending_transient_retry = False
-                            missions[mission_id].infra_retries += 1
-                    failed_spawn_calls[call.index] = call
+                    failed_spawn_calls[call.index] = mission
                     continue
 
                 awaiting_capacity_reconcile = False
@@ -2410,40 +2496,16 @@ def audit_records(
                 if call.call_id:
                     call_id_to_spawn_index[call.call_id] = call.index
 
-                if mission_id:
-                    if mission_id not in missions:
-                        missions[mission_id] = MissionState(mission_id=mission_id, child_ids=[provisional_id])
-                        if consumed_spawn_infra_retry:
-                            missions[mission_id].infra_retries += 1
-                            report.infra_retries += 1
-                    else:
-                        m = missions[mission_id]
-                        m.child_ids.append(provisional_id)
-                        if m.pending_transient_retry or consumed_spawn_infra_retry:
-                            m.pending_transient_retry = False
-                            m.infra_retries += 1
-                            report.infra_retries += 1
-                            if m.infra_retries > 1:
-                                report.violations.append(
-                                    Violation(
-                                        code='SPAWN_LOOP_AFTER_ERROR',
-                                        message=(
-                                            f'Mission {mission_id!r} exceeded single transient rate-limit/transport '
-                                            f'retry allowance; fold remaining work into the root.'
-                                        ),
-                                        call_index=call.index,
-                                        child_id=provisional_id,
-                                    )
-                                )
-                        else:
-                            bump_mission_recovery(
-                                mission_id,
-                                call.index,
-                                provisional_id,
-                                'via fresh-context replacement',
-                            )
-                elif consumed_spawn_infra_retry:
-                    report.infra_retries += 1
+                if mission:
+                    if any(c.mission_id == mission_id and c is not child and not c.closed and not c.completed
+                           for c in children.values()):
+                        report.violations.append(Violation(
+                            'OVERLAPPING_ATTEMPTS', 'Previous attempt is still active or its stop is unconfirmed.',
+                            call.index, provisional_id,
+                        ))
+                    if mission.child_ids and not replace_clean_child:
+                        bump_mission_recovery(mission_id, call.index, provisional_id, 'via fresh-context replacement')
+                    mission.child_ids.append(provisional_id)
 
                 report.total_spawns += 1
                 check_concurrency(call.index, provisional_id)
@@ -2638,14 +2700,17 @@ def audit_records(
             if bname in CLOSE_TOOLS:
                 poll_streak = 0
                 poll_violation_emitted = False
-                if call.has_output and _is_tool_error(call.output, allow_child_id=False):
-                    continue
-                awaiting_capacity_reconcile = False
-                consecutive_failed_spawns = 0
-                resolved_tid = resolve_cid(_target_id(args))
-                if resolved_tid and resolved_tid in children and not children[resolved_tid].closed:
-                    children[resolved_tid].closed = True
-                    report.verified_slot_releases += 1
+                if cfg.close_tool_mode == 'auto':
+                    report.close_tool_effective = True
+                if (call.base_name in MANAGE_SUBAGENTS_TOOLS
+                        and str(args.get('Action') or args.get('action') or '').strip().lower() == 'kill_all'):
+                    keys = list(children)
+                else:
+                    keys = [resolve_cid(raw) for raw in _target_ids(args)]
+                pending_closes[call.index] = [
+                    (children[key], {key} | {a for a, cid in alias_to_cid.items() if cid == key})
+                    for key in keys if key and not children[key].closed
+                ]
                 continue
 
             if bname in WAIT_TOOLS:
@@ -2676,6 +2741,18 @@ def audit_records(
             if resolve_cid(linked_call.caller_id) is not None or linked_call.caller_depth > session_depth:
                 continue
             bname = linked_call.base_name
+            if linked_call.index in pending_closes:
+                args = linked_call.args
+                close_all = str(args.get('Action') or args.get('action') or '').strip().lower() == 'kill_all'
+                for child, aliases in pending_closes.pop(linked_call.index):
+                    if child.closed or not _close_confirmed(out_payload, aliases, all_children=close_all):
+                        continue
+                    child.closed = True
+                    report.verified_slot_releases += 1
+                    awaiting_capacity_reconcile = False
+                    consecutive_failed_spawns = 0
+                    pending_spawns.pop(child.spawn_index, None)
+                continue
             is_manage_subagents_list = False
             if bname in MANAGE_SUBAGENTS_TOOLS:
                 action = str(linked_call.args.get('Action') or linked_call.args.get('action') or '').strip().lower()
@@ -2693,16 +2770,16 @@ def audit_records(
                     continue
 
             if bname in SPAWN_TOOLS and linked_call.index in failed_spawn_calls:
-                failed_call = failed_spawn_calls.pop(linked_call.index)
+                mission = failed_spawn_calls.pop(linked_call.index)
                 report.failed_spawns += 1
                 err_str = _error_text(out_payload)
                 if UNAVAILABLE_ROLE_ERROR_RE.search(err_str):
                     bad_role = (
-                        failed_call.args.get('agent_type')
-                        or failed_call.args.get('subagent_type')
-                        or failed_call.args.get('TypeName')
-                        or failed_call.args.get('Role')
-                        or failed_call.args.get('Name')
+                        linked_call.args.get('agent_type')
+                        or linked_call.args.get('subagent_type')
+                        or linked_call.args.get('TypeName')
+                        or linked_call.args.get('Role')
+                        or linked_call.args.get('Name')
                     )
                     if not bad_role:
                         err_role_match = re.search(
@@ -2716,28 +2793,16 @@ def audit_records(
                             code='UNAVAILABLE_AGENT_TYPE',
                             message=(
                                 f'Spawn failed because requested agent_type {bad_role!r} '
-                                f'is not configured in the active runtime.'
+                                f'was unavailable in the active runtime.'
                             ),
-                            call_index=failed_call.index,
+                            call_index=linked_call.index,
                         )
                     )
-                failed_mid = _extract_mission_id(failed_call.args)
-                if QUOTA_EXHAUSTED_RE.search(err_str):
-                    hard_quota_exhausted = True
-                    pending_transient_spawn_retry = False
-                elif TRANSIENT_INFRA_ERROR_RE.search(err_str):
-                    mid_exhausted = bool(failed_mid and failed_mid in missions and missions[failed_mid].infra_retries >= 1)
-                    if transient_spawn_retries == 0 and not mid_exhausted:
-                        pending_transient_spawn_retry = True
-                        if failed_mid:
-                            ensure_mission(failed_mid, f'failed_spawn#{failed_call.index}')
-                            missions[failed_mid].pending_transient_retry = True
-                    else:
-                        pending_transient_spawn_retry = False
-                        consecutive_failed_spawns = max(consecutive_failed_spawns, 2)
-                elif CAPACITY_ERROR_RE.search(err_str):
+                observe_failure(mission, err_str, linked_call.index,
+                                zero_effects=_dispatch_rejected(out_payload), origin='dispatch')
+                if CAPACITY_ERROR_RE.search(err_str) and not TRANSIENT_INFRA_ERROR_RE.search(err_str):
                     awaiting_capacity_reconcile = True
-                else:
+                elif not mission or not (mission.blocked or mission.retry_origin):
                     consecutive_failed_spawns += 1
                 continue
 
@@ -2759,7 +2824,7 @@ def audit_records(
                     )
                     status_kind, err_detail = _classify_state_and_detail(out_payload)
                     if status_kind == 'terminal' or (not bg and status_kind != 'non_terminal'):
-                        mark_child_terminal(children[prev_id], err_detail)
+                        mark_child_terminal(children[prev_id], err_detail, zero_effects=_zero_effects_verified(out_payload))
                 continue
 
             if bname in WAIT_TOOLS:
@@ -2778,20 +2843,23 @@ def audit_records(
                                 and not live_child.completed
                                 and live_cid not in listed_cids
                             ):
-                                updates[live_cid] = ('terminal', '')
+                                updates[live_cid] = ('terminal', '', False)
                 any_terminal = False
-                for raw_key, (state_kind, err_detail) in updates.items():
+                for raw_key, (state_kind, err_detail, clean) in updates.items():
                     resolved = resolve_cid(raw_key)
                     if resolved and resolved in children and state_kind == 'terminal':
-                        mark_child_terminal(children[resolved], err_detail)
+                        mark_child_terminal(children[resolved], err_detail, zero_effects=clean)
                         any_terminal = True
-                all_non_terminal = bool(updates) and all(kind == 'non_terminal' for kind, _ in updates.values())
+                all_non_terminal = bool(updates) and all(kind == 'non_terminal' for kind, _, _ in updates.values())
                 non_blocking_poll = (
                     bname == 'TaskOutput' and linked_call.args.get('block') is False and not any_terminal
                 )
                 if any_terminal:
                     awaiting_capacity_reconcile = False
                     consecutive_failed_spawns = 0
+                    poll_streak = 0
+                    poll_violation_emitted = False
+                elif bname != 'list_agents' and not non_blocking_poll and _long_or_unspecified_wait(linked_call.args):
                     poll_streak = 0
                     poll_violation_emitted = False
                 elif bname != 'list_agents' and (timed_out or all_non_terminal or non_blocking_poll):
@@ -2816,6 +2884,7 @@ def audit_records(
     all_children = {**archived_children, **children}
     report.recoveries_by_child = {cid: c.recoveries for cid, c in all_children.items()}
     report.recoveries_by_mission = {mid: m.recoveries for mid, m in missions.items()}
+    report.infra_retries_by_mission = {mid: m.infra_retries for mid, m in missions.items()}
     report.unclosed_at_exit = [cid for cid, c in children.items() if _requires_explicit_close(c)]
     report.active_at_exit = [
         cid for cid, c in children.items() if not c.closed and not c.completed
@@ -2848,26 +2917,28 @@ def audit_file(path: Path | str, config: AuditConfig | None = None) -> AuditRepo
 
 def format_markdown(reports: list[AuditReport]) -> str:
     lines = [
-        '| Trace | Status | Spawns | Peak Conc. | Verified Releases | Active @ Exit | Unclosed @ Exit | Max Recoveries | Infra Retries | Post-Close Wakeups | Full Forks | Compactions | Violations |',
-        '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
+        '| Trace | Status | IDs / Attempts | Spawns | Peak Conc. | Verified Releases | Active @ Exit | Unclosed @ Exit | Max Recoveries | Infra Retries | Post-Close Wakeups | Full Forks | Compactions | Findings |',
+        '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
     ]
     for r in reports:
-        status = 'PASS' if not r.violations else 'FAIL'
+        status = r.status
         max_rec = max(
             [*r.recoveries_by_child.values(), *r.recoveries_by_mission.values()],
             default=0,
         )
-        codes = ', '.join(v.code for v in r.violations) if r.violations else 'none'
+        codes = ', '.join(dict.fromkeys(v.code for v in r.violations + r.unverified)) or 'none'
+        if r.unverified:
+            max_rec = 'unknown'
         lines.append(
-            f'| `{r.source}` | {status} | {r.total_spawns} | {r.peak_concurrency} | '
+            f'| `{r.source}` | {status} | {r.identified_attempts}/{r.attempts} | {r.total_spawns} | {r.peak_concurrency} | '
             f'{r.verified_slot_releases} | {len(r.active_at_exit)} | {len(r.unclosed_at_exit)} | {max_rec} | '
             f'{r.infra_retries} | {r.post_close_wakeups} | {r.full_history_forks} | {r.compactions} | {codes} |'
         )
     for r in reports:
-        if r.violations:
+        if r.violations or r.unverified:
             lines.append('')
-            lines.append(f'### Violations in `{r.source}`')
-            for v in r.violations:
+            lines.append(f'### Findings in `{r.source}`')
+            for v in r.violations + r.unverified:
                 loc = f' (call #{v.call_index})' if v.call_index is not None else ''
                 target = f' [{v.child_id}]' if v.child_id else ''
                 lines.append(f'- `{v.code}`{loc}{target}: {v.message}')
@@ -2884,7 +2955,7 @@ def main(argv: list[str] | None = None) -> int:
     close_group = parser.add_mutually_exclusive_group()
     close_group.add_argument('--require-close', action='store_true', help='Require close_agent on every spawned child')
     close_group.add_argument('--no-close-tool', action='store_true', help='Treat runtime as lacking a close tool')
-    parser.add_argument('--strict', action='store_true', help='Exit 1 when any lifecycle violation is found')
+    parser.add_argument('--strict', action='store_true', help='Exit 1 on violations or unverified mission evidence')
     args = parser.parse_args(argv)
 
     if (args.max_children is not None and args.max_children < 0) or args.max_recoveries < 0 or args.max_poll_streak < 0:
@@ -2911,7 +2982,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(format_markdown(reports))
 
-    if args.strict and any(r.violations for r in reports):
+    if args.strict and any(r.status != 'PASS' for r in reports):
         return 1
     return 0
 

@@ -3,17 +3,17 @@
     "tool": "collaboration.spawn_agent",
     "call_id": "s1",
     "args": {
-      "task_name": "parser",
+      "task_name": "m07_a1",
       "fork_turns": "none",
       "agent_type": "explorer",
-      "message": "Mission ID: parse-1\nRead parser.py only. Identify the empty-input branch with a line reference. No edits or delegation."
+      "message": "Mission ID: m07\nRead parser.py only. Identify the empty-input branch with a line reference. No edits or delegation."
     },
-    "output": {"agent_path": "/root/parser"}
+    "output": {"agent_path": "/root/m07_a1"}
   },
   {
     "tool": "collaboration.wait_agent",
     "call_id": "w1",
     "args": {},
-    "output": {"/root/parser": "completed"}
+    "output": {"/root/m07_a1": "completed"}
   }
 ]

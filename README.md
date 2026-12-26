@@ -56,7 +56,7 @@ default_subagent_model = "gpt-6.2-sol"
 default_subagent_reasoning_effort = "high"
 ```
 
-自定义角色里的同名设置可能覆盖派发参数。查看 [Codex 官方优先级](https://developers.openai.com/codex/subagents/) 和[选模规则](skills/multi-agent-router/references/hosts.md)。请区分请求的型号和实际运行的型号。
+“沿用子任务默认设置”和“必须与主线程的模型、推理强度一致”是两个要求。后者需要核对角色、默认设置及实际可用的覆盖参数。自定义角色里的同名设置可能覆盖派发参数。查看 [Codex 官方优先级](https://developers.openai.com/codex/subagents/) 和[选模规则](skills/multi-agent-router/references/hosts.md)。请区分请求的型号和实际运行的型号。
 
 ## 本地检查
 
@@ -67,7 +67,7 @@ python3 -B -m unittest discover -s tests
 python3 -B skills/multi-agent-router/scripts/audit_trace.py --strict --no-close-tool examples/handoff.json
 ```
 
-[模拟记录](examples/handoff.json)中，一个子智能体已完成，宿主没有关闭工具。表格会显示 `PASS`、1 次派发、0 次已确认的资源释放。审计只能检查记录中可见的行为。成功交付、验收通过和资源释放需要分别核实。
+[模拟记录](examples/handoff.json)中，一个子智能体已完成，宿主没有关闭工具。表格会显示 `PASS`、1 次派发、0 次已确认的资源释放。支持 `task_name` 时使用 `m07_a1`、`m07_a2` 这类唯一名称，每次尝试递增序号，消息首行保留 `Mission ID: m07`。审计表显示可关联的派发次数和总次数。身份或重试证据不足会标记 `UNVERIFIED`，明确违规显示 `FAIL`。两种情况在 `--strict` 下都返回 1，解析错误返回 2。审计只能检查记录中可见的行为。成功交付、验收通过和资源释放需要分别核实。
 
 **请勿公开真实对话或审计输出。** 文件路径、任务标识和工具参数可能包含私密信息。脚本只读取指定文件或标准输入，结果写到终端。反馈问题时请使用最小合成样例。更多场景见[行为检查表](skills/multi-agent-router/references/behavior-checks.md)。
 

@@ -26,7 +26,7 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(report["total_spawns"], 1)
         self.assertEqual(report["verified_slot_releases"], 0)
         self.assertEqual(report["active_at_exit"], [])
-        self.assertEqual(report["unclosed_at_exit"], ["/root/parser"])
+        self.assertEqual(report["unclosed_at_exit"], ["/root/m07_a1"])
 
     def test_completion_when_close_is_required(self):
         code, report = self.run_audit("--require-close")

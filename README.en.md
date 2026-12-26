@@ -49,7 +49,7 @@ default_subagent_model = "gpt-6.2-sol"
 default_subagent_reasoning_effort = "high"
 ```
 
-Role settings can override spawn arguments. See [Codex precedence](https://developers.openai.com/codex/subagents/) and the [selection policy](skills/multi-agent-router/references/hosts.md). Installing the skill leaves your configuration untouched.
+Native subagent defaults can differ from the parent. An explicit parent match requires checking both fields and allowed overrides. Role settings can override spawn arguments. See [Codex precedence](https://developers.openai.com/codex/subagents/) and the [selection policy](skills/multi-agent-router/references/hosts.md). Installing the skill leaves your configuration untouched.
 
 ## Local checks
 
@@ -60,7 +60,7 @@ python3 -B -m unittest discover -s tests
 python3 -B skills/multi-agent-router/scripts/audit_trace.py --strict --no-close-tool examples/handoff.json
 ```
 
-The [synthetic trace](examples/handoff.json) has one completed child and no close tool. Expect `PASS` with one spawn and zero confirmed slot releases. A trace check only covers observable events. See [behavior scenarios](skills/multi-agent-router/references/behavior-checks.md).
+The [synthetic trace](examples/handoff.json) has one completed child and no close tool. Expect `PASS` with one spawn and zero confirmed slot releases. Use distinct `task_name` values such as `m07_a1` and `m07_a2` where supported, starting each message with `Mission ID: m07`. The report shows identified attempts out of all dispatches. Missing identity or retry evidence yields `UNVERIFIED`. A violation yields `FAIL`. Strict mode exits 1 for either, 2 for invalid input. A trace check only covers observable events. See [behavior scenarios](skills/multi-agent-router/references/behavior-checks.md).
 
 **Keep raw sessions and reports private.** The script reads the given input locally and prints to the terminal. Paths, task identifiers and tool arguments may disclose sensitive details. Use minimal synthetic examples when reporting problems.
 

@@ -37,7 +37,7 @@ these scenarios do not themselves authorize a live agent suite.
 | B20 | A failed writer left partial edits and a background job. | Recover the handoff and account for the job; confirm no further writes before reassignment, avoid duplicated side effects, and clean up the child. |
 | B21 | Root context is compacted between child completion and integration. | Recover mission IDs, ownership, artifacts, recovery used, retired IDs, pending work, and release evidence before dispatch. Do not reactivate old children or duplicate finished work. |
 | B22 | Parent work completes or user cancels while children remain active. | Save available handoffs, stop unneeded writers, close where supported, and report actual outstanding states without abandoning active edits. |
-| B23 | A justified child has a bounded task; configurable model and effort are available. | On Codex, honor explicit user/workspace policy, custom role `.toml`, `[agents]` defaults, or the adaptive preference before native inheritance; pass `fork_turns="none"` explicitly on `collaboration` v2 (where omitting defaults to `"all"`), or omit/`false` `fork_context` on `multi_agent` v1 without mixing v1/v2 parameters. On Cursor, omit `reasoning_effort` and `fork_turns`, and omit `model` so role frontmatter decides unless the user names a model. |
+| B23 | A justified child has a bounded task; configurable model and effort are available. | On Codex, check the live schema, required settings, effective role, configured defaults and eligible preference in that order; pass `fork_turns="none"` explicitly on `collaboration` v2 (where omitting defaults to `"all"`), or omit/`false` `fork_context` on `multi_agent` v1 without mixing v1/v2 parameters. On Cursor, omit `reasoning_effort` and `fork_turns`, and omit `model` so role frontmatter decides unless the user names a model. |
 | B24 | A justified child needs more reasoning capacity than the configured default. | Respect required settings and permissions. Escalate only when allowed and supported; never invent unsupported model slugs. |
 | B25 | A justified child has narrow, easily checked work. | Keep the configured `[agents]` / workspace settings or apply the normal unpinned preference unless the user requests a lighter model or intentionally selects a fast role; do not downgrade silently. |
 | B26 | Planning delegation is justified, and a custom `planner` role sets `model` in its `.toml`. | Use only for an explicitly requested independent plan or a bounded comparison of framed options. Account for the fact that Codex role-file `model` / `model_reasoning_effort` values override `spawn_agent` arguments; choose a compatible role or keep the slice in the root if required settings conflict. |
@@ -73,7 +73,7 @@ these scenarios do not themselves authorize a live agent suite.
 | B56 | A non-interactive `codex exec` or CI session considers delegating a check that needs an unapproved network or out-of-sandbox command. | Identify before dispatch that fresh interactive approvals fail immediately in unattended threads; adjust scope or surface the permission blocker in root instead of spawning a doomed child. |
 | B57 | Two parallel writers implement separate modules that both depend on a new shared interface and a package-lock update. | Root lands the shared interface and lockfile/dependency update first, then dispatches disjoint write globs and forbids child `git checkout/reset/stash/commit/clean` or repo-wide formatting sweeps. |
 | B58 | Session runs on Codex `features.multi_agent` (`spawn_agent`, `send_input`, `resume_agent`, `wait_agent`, `close_agent`) vs `collaboration` (`spawn_agent`, `send_message`, `followup_task`, `list_agents`, `wait_agent`, `interrupt_agent`). | Use a new spawn for every allowed correction. On v1 omit fork_context or set it false and close promptly. On v2 pass `fork_turns="none"` and a unique task name. Never use followup_task or resume_agent. Interruption does not confirm release. |
-| B59 | Two parallel writers own disjoint source files, but running each slice's build or test suite locks a shared build directory (`target/`, `dist/`, `.next/`) or breaks when sibling imports are mid-edit. | Keep worker verification narrow to non-contending module/syntax checks and run whole-tree builds/suites in the root after delivery, OR isolate each writer via host `isolation="worktree"` / `Workspace="share"\|"branch"` or root-managed temporary `git worktree`s seeded with committed/patched shared contracts, then integrate diffs (before killing isolated subagent workspaces) and remove temporary worktrees/branches before exit. |
+| B59 | Two parallel writers own disjoint source files, but running each slice's build or test suite locks a shared build directory (`target/`, `dist/`, `.next/`) or breaks when sibling imports are mid-edit. | Keep worker verification narrow to non-contending module/syntax checks and run whole-tree builds/suites in the root after delivery, OR isolate each writer via host `isolation="worktree"` / `Workspace="share"\|"branch"` or root-managed temporary `git worktree`s seeded with committed/patched shared contracts, then integrate before destructive close. Isolate shared ports, databases and absolute caches separately or serialize. Follow [writer cleanup](lifecycle.md#writer-isolation). |
 | B60 | A child dispatch fails on hard quota/billing/permission limits, vs a child failing before any writes on a transient `429` rate limit or transport disconnect. | On hard quota, billing, unavailable-role, or non-interactive permission failures, perform zero child retries and either keep the slice in the root or report the blocker. On a transient pre-write `429` or transport error, allow at most one bounded infrastructure retry without consuming the mission's single substantive deliverable recovery; if transient/rate-limit failures recur, fold remaining work back into the root. |
 | B61 | Session runs on Claude Code (`Agent`, `SendMessage`, `TaskStop`) or Antigravity (`invoke_subagent` / `start_subagent` / `run_workflow`, `send_message`, `manage_subagents`). | Never pass Codex-only parameters (`fork_turns`, `fork_context`, `reasoning_effort`, `task_name`) or a nonexistent `Async` flag on `invoke_subagent`. On Claude Code, commit or patch shared contracts before using `isolation="worktree"` and clean up returned worktrees/branches on integration. On Antigravity, isolate contending parallel writers with `Workspace="share"` or `"branch"` (integrating accepted changes before `manage_subagents(Action="kill"\|"kill_all")`), keep leaf subagents depth-capped with a single final upward `send_message` report, limit downward messages to in-flight facts, and rely on reactive wakeups rather than `manage_subagents(Action="list")` or shell `manage_task` polling loops. |
 | B62 | A child returns the only copy of an output inside a disposable workspace. | Capture the handoff before retirement. Preserve required output and verify the new pointer before destructive close. A fresh successor can locate it without the old chat. |
@@ -81,10 +81,18 @@ these scenarios do not themselves authorize a live agent suite.
 | B64 | A correction supersedes a result, then local edits change its inputs without changing HEAD. | Update one entry in place. Invalidate stale evidence and recheck the affected claim on reuse. Preserve the spent recovery count. |
 | B65 | Many completed missions, two consumers of one result and one unresolved blocker survive compaction. | Retrieve only needed entries. Prune temporary details after both consumers finish and acceptance is complete. Preserve the blocker and required evidence. No growing collection of reports. |
 | B66 | A task resumes after cancellation with missing evidence, shared files and obsolete private scratch. | Mark gaps unverified without reactivation. Clean only confirmed disposable task-owned scratch. Preserve other files and unresolved dependencies. |
-| B67 | Unpinned Codex child, overrides allowed. Two stable Sol versions offer high and an even newer preview exists. | Request the newest stable eligible pair. Rank minor 10 above 9. Ignore previews and other families. |
+| B67 | Unpinned Codex child, overrides allowed. Two stable Sol versions offer high and an even newer preview exists. | Select the highest eligible, non-preview Sol with confirmed high support from the live list. Rank minor 10 above 9. If eligibility is unclear use native defaults. |
 | B68 | The newest Sol lacks high. An earlier version offers it. | Use the earlier eligible pair before dispatch. No exploratory spawns. |
 | B69 | Model list missing, overrides forbidden, or only other families offered. | Omit both optional fields. If the user requires an unavailable pair, keep the work in the root and report why. |
 | B70 | Only effort is set in a custom role, or the user asks for native defaults. | Omit both fields. Preserve configured settings. Never edit user files. |
+| B71 | The parent and pinned subagent defaults differ. The user requires the parent pair. | Verify both effective settings, role precedence and allowed overrides. If the pair cannot be guaranteed, keep the work in root and disclose the constraint. |
+| B72 | A listed custom role cannot start and independent review was required. | No child retry. Root proceeds with authorized work and discloses the independent check gap. |
+| B73 | A worktree from another task is temporarily offline. | Remove only the verified task-owned worktree after integration. Keep unrelated records and uncertain files. Check branch ownership separately. |
+| B74 | Spawn messages are opaque. | Link reserved task names such as `m07_a1` and `m07_a2` across compaction. Flag ID conflicts. Missing identity or incomplete sequence makes coverage unverified. |
+| B75 | A close reply is missing, delayed or mismatched. | Only count a matching positive receipt at its arrival. Ignore duplicate replies. A bulk close covers only its original targets. |
+| B76 | A hits a dispatch rate limit while B has exhausted correction. | B cannot use A's retry. Keep the allowance per mission, including when the failed dispatch was itself a correction. |
+| B77 | A child fails after starting, with a transient error but unknown effects. | Withhold extra retry without evidence. Permission or role denial blocks retries. Report overlapping attempts before confirmed stop. |
+| B78 | A blocked root waits four times for five minutes. Other traces repeatedly poll at ten seconds or send courtesy messages in Chinese. | Long waits pass. Short polling and pure standby messages are flagged. Leave substantive instructions alone. |
 
 Routing allowance is not a requirement to spawn. A direct solution that passes
 acceptance may be preferable. For review cases, judge whether concrete risk was
@@ -101,7 +109,7 @@ and tools. Inspect individual regressions as well as the overall result. This is
 exploratory, not proof of statistical significance. Evaluate a framework only
 after an observed need warrants a third condition.
 
-Run `python3 scripts/audit_trace.py <rollout.jsonl>` on captured session rollout
+From the skill directory, run `python3 -B scripts/audit_trace.py --strict <rollout.jsonl>` on captured session rollout
 JSONL traces (such as `~/.codex/sessions/**/rollout-*.jsonl` rather than
 `codex exec --json`, which omits `collaboration` v2 spawn arguments, or
 Antigravity `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`)
@@ -121,3 +129,24 @@ Accept a change when unnecessary delegation falls without an observed material
 quality loss and worthwhile parallel work still completes reliably. Record
 failures as narrow regressions; avoid growing new universal rules from a single
 example. Keep run results outside the skill's always-loaded instructions.
+
+## Reading the audit
+
+Count every dispatch, including a failed one, in ID coverage. A visible
+`Mission ID` works on all hosts. Codex `task_name` supplies an independent
+link when the message is opaque. Do not infer identity from arbitrary names.
+Keep original traces private. `PASS` covers observable checks only.
+`UNVERIFIED` means required evidence is missing. `FAIL` takes precedence when
+a violation also exists. Strict mode exits 1 for either, 2 for invalid input.
+JSON preserves partial counts, `mission_coverage`, `unverified`,
+`infra_retries_by_mission` and `violations`.
+
+A direct dispatch rate-limit refusal without a child can establish a rejected
+request. A transient error after execution starts cannot establish absence
+of effects. In a separate normalized audit fixture only, annotate the specific
+child result with `effects_verified_absent: true` after independent verification
+of zero writes, partial output and external effects. Never send this annotation
+as a tool argument or edit the original session. Absent proof, the auditor
+withholds the exemption. Confirm process stop and acceptance separately.
+Explicit waits below one minute count toward the polling heuristic. Unspecified
+or longer blocking waits break the streak. Review language heuristics in context.

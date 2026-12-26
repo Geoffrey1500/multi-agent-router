@@ -1,101 +1,77 @@
 # Host settings
 
-Read only the active runtime's section before the first dispatch. Follow actual
-exposed tool schemas; shared routing rules do not make Codex, Cursor, or other
-harnesses interchangeable.
+Read the relevant section when the live schema, permissions or model choice
+need clarification. Use the current tools, role descriptions and constraints.
+If a role is unavailable even when listed, root takes over and reports any
+missing independent check. Never silently downgrade required settings.
+For any host, verify required model and effort before dispatch. If a
+substitution occurs, report it and flag the affected result as unverified.
 
 ## Codex
 
-### Model and reasoning precedence
+### Choose by exposed tools
 
-Honor an explicit user choice or workspace `AGENTS.md` policy first. Otherwise,
-Codex resolves subagent settings in this order:
-
-1. Custom agent file (`~/.codex/agents/*.toml` or `.codex/agents/*.toml`, where
-   project files override user files and matching names override built-ins). A
-   `model` or `model_reasoning_effort` set in the role file overrides
-   `spawn_agent` arguments; if the role sets only `model`, Codex preserves the
-   previously resolved effort, so check compatibility before dispatch.
-2. Explicit `spawn_agent` arguments (`model`, `reasoning_effort`).
-3. `[agents]` config (`agents.default_subagent_model`,
-   `agents.default_subagent_reasoning_effort`).
-4. Parent turn's `model` and `model_reasoning_effort` (or the selected model's
-   default effort when `model` changes without an explicit effort).
-
-### Codex default preference
-
-Prefer the newest available stable **Sol** at **high** for an otherwise
-unconfigured child. This is a routing preference, applied before spawning.
-It never changes settings on disk.
-
-1. Honor required user and project choices within runtime limits. If a role
-   conflicts, use an equivalent compatible role or keep the work in the root.
-   Respect role and configured subagent defaults when the user has not asked
-   to override them. If either field is pinned, leave both to Codex unless
-   an explicit request requires an override. An explicit request to inherit
-   means omit both fields.
-2. For an unpinned child, first check whether the live tool and instructions
-   permit choosing a model and effort. If so, consult the current subagent
-   model list (for example, `list_agent_models`) once per unchanged session.
-   Use only exact listed IDs matching `^gpt-([0-9]+)(?:\.([0-9]+))?-sol$`
-   with confirmed support for `high`. Rank by integer (major, minor), using
-   zero for an omitted minor. Request the highest eligible listed ID as
-   `model` together with `reasoning_effort="high"` in a fresh context.
-3. If settings are unclear, overrides are restricted, the list is missing,
-   or no pair qualifies, omit both fields and use native defaults. This
-   fallback applies only to a preference. Never guess IDs, probe with test
-   spawns, or silently relax an explicit requirement. If a required model
-   cannot be used, explain the constraint and keep the work in the root.
-   If a dispatch is denied, follow the [recovery rules](lifecycle.md).
-   Distinguish a requested pair from a confirmed runtime selection.
-
-Pass `fork_turns="none"` explicitly on `collaboration` `spawn_agent`: `fork_turns`
-supports only `"none"` and `"all"` and **defaults to `"all"`** when omitted. On
-`features.multi_agent` (v1), `fork_context` defaults to `false` when omitted
-(do not pass `fork_context` on v2 or `fork_turns`/`task_name` on v1). Avoid
-`fork_turns="all"` and `fork_context=true`: even where role or model overrides
-still apply, full-history forks copy parent context noise and token cost.
-
-### Permissions, sandboxing, and surfaces
-
-Subagents inherit the parent turn's sandbox and approval policy. Setting
-`sandbox_mode`, `approval_policy`, `model_provider`, or `mcp_servers` inside a
-custom `.codex/agents/*.toml` file does not override the parent session. Narrow
-a custom role's capabilities only through supported keys (`features.shell_tool =
-false`, `features.apps = false`, `features.plugins = false`,
-`features.memories = false`, `features.request_permissions_tool = false`,
-`skills.config`, `skills.bundled.enabled = false`, or
-`skills.include_instructions = false`). Never claim enforced read-only isolation
-from role instructions or an ignored `sandbox_mode` key.
-
-In non-interactive runs where fresh approval prompts cannot surface, any action
-needing new approval fails immediately and returns to the parent. Hosted ChatGPT
-Work subagents share parent tools without local `.codex/agents/*.toml` files or
-local OS sandbox controls. Codex desktop Git worktrees (`--worktree`) isolate
-separate chats, not sibling subagents within one session—parallel children in
-the same chat share the parent working directory and Git index unless the root
-creates and cleans up separate temporary `git worktree` paths for contending
-builds or suites.
-
-### Multi-agent tool surfaces
-
-Codex exposes either stable `features.multi_agent` (v1) tools or `collaboration`
-(`multi_agent_v2`) tools; inspect the active tool schema and do not mix v1 and
-v2 parameters:
-
-| Tool | Surface | Lifecycle use |
+| Surface | Dispatch | Running and retirement |
 | --- | --- | --- |
-| `spawn_agent` | v1 & v2 | Start a bounded child (`explorer`, `worker`, `default`, or an exposed custom `agent_type`) within `agents.max_concurrent_threads_per_session` (legacy `agents.max_threads`) and host depth limits. On v2 (`task_name` required), always set `fork_turns="none"` (omitting defaults to `"all"`), and instruct children not to spawn subagents because v2 exposes `collaboration` tools to children unless depth-capped. On v1, omit `fork_context` or set `fork_context=false`. |
-| `send_input` | v1 | Only necessary facts during an active attempt. Never start a new turn. |
-| `send_message` | v2 | Queue necessary in-flight facts on a running agent **without triggering a new turn**. Never use on an idle/completed child expecting a corrective turn, and never send courtesy/standby notes. |
-| `followup_task` | v2 | Do not use. Spawn a fresh child for allowed correction. |
-| `resume_agent` | v1 | Never reopen a child. |
-| `wait_agent` / `list_agents` | v1 & v2 (`list_agents` v2) | Wait or inspect live status only after root work is exhausted and a child output is a real dependency. Batch waits instead of polling; an ordinary wait timeout is not failure. |
-| `close_agent` | v1 | Close accepted or retired children (and open descendants) promptly; completed v1 children still occupy concurrency slots until closed. |
-| `interrupt_agent` | v2 | Stops an active turn while leaving the child live for messages/follow-ups. Does not prove closure, freed capacity, or stopped child background jobs. |
+| `features.multi_agent` with `send_input` and `close_agent` | `spawn_agent` with `fork_context=false` or omit it. Do not mix in `fork_turns` or `task_name`. | Send only necessary in-flight facts via `send_input`. Never use `resume_agent`. Close retired children promptly when safe. |
+| `collaboration` with `send_message` and `interrupt_agent` | `spawn_agent` with explicit `fork_turns="none"`. Omission can copy full history. Do not pass `fork_context`. | `send_message` only queues facts for a running child. Never use `followup_task`. Interruption stops a turn without proving closure, release or process stop. |
+
+Use only exposed fields. If the schema differs, follow its actual capabilities.
+Start each dispatch with its mission ID, e.g. `Mission ID: m07`. When
+`task_name` is available, reserve an opaque session-unique mission prefix
+(`m` plus digits) and append `_a` plus the attempt number starting at 1.
+Use `m07_a1`, `m07_a2`, etc. Increment for every attempt including infrastructure
+retries. Keep the mission prefix fixed. Never encode business details.
+
+Respect host depth and capacity. Forbid child spawns even if tools are
+exposed. Use `wait_agent` for dependencies and `list_agents` when available
+to reconcile uncertain state. Confirm closure only by a successful close
+receipt. Follow [recovery rules](lifecycle.md#recovery-and-context).
+
+### Model and reasoning
+
+Honor user and workspace requirements within live tool restrictions. Check
+the effective custom role in project `.codex/agents/*.toml` or user
+`~/.codex/agents/*.toml` (project wins on collision). Role `model` and
+`model_reasoning_effort` override corresponding spawn arguments. Check
+both fields for compatibility when only one is set. Spawn arguments take
+precedence over `agents.default_subagent_model` and
+`agents.default_subagent_reasoning_effort`. Otherwise native resolution
+uses parent settings or the selected model's default effort.
+
+- **Native defaults** — omit both fields when requested or when either
+  setting is pinned and no override is required. Preserve role and configured
+  defaults. Omission alone cannot guarantee a parent match.
+- **Required settings** — for an explicit pair or required parent match,
+  resolve the target model and effort and check both against role, defaults,
+  allowed overrides and model support. Use a compatible role and pass
+  supported overrides only where needed and permitted. If the match cannot
+  be established, explain the constraint and keep work in root. Distinguish
+  requested settings from confirmed selection and disclose substitutions.
+- **Unpinned preference** — where overrides are allowed, consult the current
+  model list (e.g. `list_agent_models`) once per unchanged session. Prefer
+  the highest listed Sol ID supporting `high` and eligible for normal use.
+  Exclude previews. Match exact IDs against `^gpt-([0-9]+)(?:\.([0-9]+))?-sol$`
+  and rank numeric major then minor (omitted minor is zero). Request the
+  listed ID with `reasoning_effort="high"` in fresh context. If eligibility,
+  availability or support is uncertain, omit both fields. Never guess IDs,
+  probe by spawning or edit settings.
+
+### Permissions and isolation
+
+Subagents inherit parent sandbox and approval policy. Custom role
+`sandbox_mode`, `approval_policy`, `model_provider` and `mcp_servers` cannot
+override the session. Use supported restrictions such as disabling
+`features.shell_tool`, `features.apps`, `features.plugins`, `features.memories`
+or `features.request_permissions_tool`, and supported skill configuration.
+Verify actual access before claiming enforcement. In unattended runs fresh
+approval requests fail immediately. Hosted ChatGPT Work shares parent tools
+without local role files or OS sandbox controls. Desktop `--worktree` separates
+chats. Siblings share the checkout and index unless separately isolated.
 
 ## Cursor
 
+Put the mission identity in the prompt on this and all subsequent hosts.
 Use `Task`, never Codex-only parameters such as `fork_turns` or
 `reasoning_effort`. Put a self-contained mission in `prompt`, omitting `resume`
 for every attempt. Always create a new Task for a permitted correction.
@@ -111,8 +87,7 @@ keep the slice in the root.
 Omit `model` so the role's frontmatter applies; passing `model` on `Task`
 overrides it. Pass `model` only when the user names one for that dispatch. The
 task card shows the model that actually ran; Cursor may substitute a model when
-plan or admin limits block the configured one. Report the substitution instead
-of retrying.
+plan or admin limits block the configured one. Report substitutions without retrying.
 
 Instruct children not to spawn agents, since Cursor does not enforce depth
 limits. Use `readonly: true` in `.cursor/agents/*.md` frontmatter (or built-in
@@ -145,8 +120,8 @@ When parallel writers would contend on builds or shared locks, `Agent` supports
 `.claude/worktrees/`). Because `isolation: "worktree"` branches from committed
 refs (defaulting to `origin/HEAD` unless `worktree.baseRef` is set) and never
 copies dirty working-tree edits, commit or patch shared contract baselines
-first; review/integrate the returned branch or worktree diff in the root and
-remove temporary worktrees/branches once integrated. Use `TaskStop` when exposed
+first. Integrate the returned diff and follow [writer cleanup](lifecycle.md#writer-isolation).
+Use `TaskStop` when exposed
 to terminate unneeded background tasks; synchronous `Agent` completion does not
 expose a separate slot-release call.
 
@@ -184,15 +159,11 @@ child.
 Antigravity delivers reactive wakeups automatically when a background subagent
 calls `send_message(Recipient=<parent_id>, Message=...)` (`[Message] ...
 sender=<conversationId>`) or terminates. Leaf subagents send exactly one final
-`send_message` report upward without interim status updates. Inspect or
-terminate subagents with `manage_subagents` (`Action="list" | "kill" |
-"kill_all"`, `ConversationIds=[...]`), whereas `manage_task` (`Action="list" |
-"status" | "send_input" | "kill"`, `TaskId=...`) manages background shell
-commands and `schedule` timers. Never poll `manage_subagents(Action="list")` or
-`manage_task(Action="status"|"list")` in a loop or run shell `sleep` timers;
-send corrections only to a new child. Retire
-completed or unneeded subagents via `manage_subagents(Action="kill",
-ConversationIds=[...])` (or `"kill_all"`).
+`send_message` report upward without interim status updates. Use
+`manage_subagents(Action="list")` for reconciliation. `manage_task` controls
+background shell commands and timers. Avoid polling or shell sleep loops.
+After preserving outputs, retire children individually with
+`manage_subagents(Action="kill", ConversationIds=[...])` and verify each receipt.
 
 ## Other runtimes
 
